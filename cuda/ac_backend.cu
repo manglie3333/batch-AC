@@ -21,8 +21,8 @@
 #endif
 
 #define CUDA_CHECK(call) do { \
-    cudaError_t err__ = (call); \                                                                               // 保存当前 CUDA 调用的返回状态，后面据此判断后端执行是否失败。
-    if (err__ != cudaSuccess) { \                                                                               // CUDA 调用失败时立即中断，避免继续使用错误的解码结果。
+    cudaError_t err__ = (call); \
+    if (err__ != cudaSuccess) { \
         throw std::runtime_error(std::string("CUDA error at ") + __FILE__ + ":" + std::to_string(__LINE__) + \
                                  " - " + cudaGetErrorString(err__)); \
     } \
