@@ -7,6 +7,10 @@
 #include <cmath>
 #include <math_constants.h>
 
+#ifndef BP_POSTERIOR_WINDOW_T
+#define BP_POSTERIOR_WINDOW_T 2
+#endif
+
 SparseMatrix dense_to_sparse(const std::vector<int>& H_dense, int m, int n) {                                   // 把 dense H 转为 BP 消息传递使用的 Tanner 图邻接表。
     SparseMatrix sp;
     sp.row_ptr.assign(m + 1, 0);
@@ -221,6 +225,8 @@ __device__ __forceinline__ void bp_variable_node_update_and_hard_decision(      
     float* __restrict__ p,
     int* __restrict__ hard_decision,
     const int* __restrict__ csc_to_csr,
+    int iter,
+    int posterior_window_start,
     int n)
 {
     for (int col = tid; col < n; col += blockDim.x) {                                                           // 遍历错误列。
@@ -236,7 +242,12 @@ __device__ __forceinline__ void bp_variable_node_update_and_hard_decision(      
         }
         float posterior_llr = prior_llr + sum_msgs;                                                             // posterior_llr 表示 BP 概率或 LLR 权重。
         float posterior = 1.0f / (1.0f + expf(posterior_llr));                                                  // 把后验 LLR 转成错误概率，供 AC pivot 排序使用。
-        p[col] = fmaxf(BP_POSTERIOR_CLAMP, fminf(1.0f - BP_POSTERIOR_CLAMP, posterior));                        // p 表示 BP 概率或 LLR 权重。
+        float posterior_clamped = fmaxf(BP_POSTERIOR_CLAMP, fminf(1.0f - BP_POSTERIOR_CLAMP, posterior));       // p 表示 BP 概率或 LLR 权重。
+        if (iter <= posterior_window_start) {
+            p[col] = posterior_clamped;
+        } else {
+            p[col] = fmaxf(p[col], posterior_clamped);
+        }
         hard_decision[col] = (posterior >= 0.5f) ? 1 : 0;                                                       // 根据后验概率形成 BP 硬判决错误向量。
     }
     __syncthreads();
@@ -307,6 +318,8 @@ __device__ __forceinline__ void bp_core_sum_product(                            
     int* s_converged)                                                                                           // BP 是否已解释 syndrome。
 {
     int tid = threadIdx.x;                                                                                      // block 内线程编号，用来分摊初始化工作。
+    int posterior_window_t = BP_POSTERIOR_WINDOW_T > 0 ? BP_POSTERIOR_WINDOW_T : 1;
+    int posterior_window_start = max_iters > posterior_window_t ? max_iters - posterior_window_t : 0;
 
     bp_init_convergence_state(tid, max_iters, actual_iters, converged, s_converged);                            // 初始化 BP 收敛标志和实际迭代次数。
     bp_initialize_priors_and_var_messages(tid, col_ptr, epsilon, var_msgs, prior_llr_arr, csc_to_csr, n);       // 把错误先验概率转换为 LLR，并初始化 variable-to-check 消息。
@@ -318,7 +331,7 @@ __device__ __forceinline__ void bp_core_sum_product(                            
         __syncthreads();
 
         bp_check_node_update_phi(tid, row_ptr, sigma, var_msgs, check_msgs, csr_to_csc, m);                     // BP 校验节点更新：把 syndrome 约束传给相邻错误列。
-        bp_variable_node_update_and_hard_decision(tid, col_ptr, var_msgs, check_msgs, prior_llr_arr, p, hard_decision, csc_to_csr, n);  // BP 变量节点更新：计算后验概率 p 和硬判决。
+        bp_variable_node_update_and_hard_decision(tid, col_ptr, var_msgs, check_msgs, prior_llr_arr, p, hard_decision, csc_to_csr, iter, posterior_window_start, n);  // BP 变量节点更新：计算后验概率 p 和硬判决。
         bp_check_syndrome_consistency(tid, row_ptr, col_idx, sigma, hard_decision, s_mismatch, m);              // 检查硬判决是否满足 H e = syndrome。
         bp_update_convergence_after_syndrome_check(tid, iter, actual_iters, converged, s_mismatch, s_converged);  // 若 syndrome 已匹配，记录 BP 收敛。
 
