@@ -3,6 +3,7 @@
 // ============================================================================
 
 #include "ac_decoder.h"
+#include <cub/block/block_radix_sort.cuh>
 #include <iostream>
 #include <cmath>
 #include <math_constants.h>
@@ -10,6 +11,11 @@
 #ifndef BP_POSTERIOR_WINDOW_T
 #define BP_POSTERIOR_WINDOW_T 2
 #endif
+
+constexpr int STAGE2_TOPK_BLOCK_THREADS = 256;
+constexpr int STAGE2_TOPK_ITEMS_PER_THREAD = 9;
+constexpr int STAGE2_TOPK_TILE_ITEMS = STAGE2_TOPK_BLOCK_THREADS * STAGE2_TOPK_ITEMS_PER_THREAD;
+using Stage2TopKSort = cub::BlockRadixSort<float, STAGE2_TOPK_BLOCK_THREADS, STAGE2_TOPK_ITEMS_PER_THREAD, int>;
 
 SparseMatrix dense_to_sparse(const std::vector<int>& H_dense, int m, int n) {                                   // 把 dense H 转为 BP 消息传递使用的 Tanner 图邻接表。
     SparseMatrix sp;
@@ -976,32 +982,105 @@ __device__ __forceinline__ void stage2_merge_connected_clusters(                
     __syncthreads();
 }
 
+__device__ __forceinline__ void stage2_insert_topk_candidate(
+    int col, float prob, int K, int* s_top_cols, float* s_top_probs)
+{
+    if (col < 0 || !(prob == prob)) return;
+    if (K <= 0 || prob <= s_top_probs[K - 1]) return;
+
+    int pos = K - 1;
+    while (pos > 0 && prob > s_top_probs[pos - 1]) {
+        s_top_probs[pos] = s_top_probs[pos - 1];
+        s_top_cols[pos] = s_top_cols[pos - 1];
+        pos--;
+    }
+    s_top_probs[pos] = prob;
+    s_top_cols[pos] = col;
+}
+
+__device__ __forceinline__ void stage2_collect_topk_columns(
+    const unsigned int* pivot_cols_packed, const float* p,
+    int n, int pitch, int K,
+    int* s_top_cols, float* s_top_probs,
+    int* s_chunk_cols, float* s_chunk_probs,
+    Stage2TopKSort::TempStorage& sort_storage)
+{
+    int tid = threadIdx.x;
+    for (int i = tid; i < K; i += blockDim.x) {
+        s_top_cols[i] = -1;
+        s_top_probs[i] = -CUDART_INF_F;
+    }
+    __syncthreads();
+    if (K <= 0) return;
+    int chunk_keep = (K < STAGE2_TOPK_TILE_ITEMS) ? K : STAGE2_TOPK_TILE_ITEMS;
+
+    for (int chunk_start = 0; chunk_start < n; chunk_start += STAGE2_TOPK_TILE_ITEMS) {
+        float keys[STAGE2_TOPK_ITEMS_PER_THREAD];
+        int cols[STAGE2_TOPK_ITEMS_PER_THREAD];
+
+        #pragma unroll
+        for (int item = 0; item < STAGE2_TOPK_ITEMS_PER_THREAD; item++) {
+            int c = chunk_start + tid * STAGE2_TOPK_ITEMS_PER_THREAD + item;
+            if (c < n) {
+                int word_idx = c >> 5;
+                unsigned int bit_mask = 1u << (c & 31);
+                float prob = __ldg(&p[c]);
+                if ((pivot_cols_packed[word_idx] & bit_mask) == 0 && prob == prob) {
+                    keys[item] = prob;
+                    cols[item] = c;
+                } else {
+                    keys[item] = -CUDART_INF_F;
+                    cols[item] = -1;
+                }
+            } else {
+                keys[item] = -CUDART_INF_F;
+                cols[item] = -1;
+            }
+        }
+
+        Stage2TopKSort(sort_storage).SortDescending(keys, cols);
+        __syncthreads();
+
+        #pragma unroll
+        for (int item = 0; item < STAGE2_TOPK_ITEMS_PER_THREAD; item++) {
+            int rank = tid * STAGE2_TOPK_ITEMS_PER_THREAD + item;
+            if (rank < chunk_keep) {
+                s_chunk_probs[rank] = keys[item];
+                s_chunk_cols[rank] = cols[item];
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            for (int rank = 0; rank < chunk_keep; rank++) {
+                stage2_insert_topk_candidate(s_chunk_cols[rank], s_chunk_probs[rank], K, s_top_cols, s_top_probs);
+            }
+        }
+        __syncthreads();
+    }
+}
+
 __device__ __forceinline__ void stage2_core_packed(                                                             // AC Stage2 主过程：加入 K 个高后验相关列扩展 cluster。
     unsigned int* H, int* sigma, int* pivot_rows, int* pivot_cols, int* row_pivot_cols, int* affected_rows,
     int* cluster_columns, int* cluster_id, int* row_cluster_association, int* next_cluster_id,
     unsigned int* pivot_cols_packed, unsigned int* cluster_cols_packed,
-    const float* p, int m, int n, int pitch, int K)
+    const float* p, int m, int n, int pitch, int K,
+    int* s_top_cols, float* s_top_probs, int* s_chunk_cols, float* s_chunk_probs)
 {
+    __shared__ typename Stage2TopKSort::TempStorage sort_storage;
     __shared__ int connected_clusters[256];
     __shared__ int num_clusters;
     __shared__ int s_update_list[AC_MAX_STAGE_ROWS];
     __shared__ int s_update_count;
-    __shared__ int s_affected_list[AC_MAX_STAGE_ROWS];
-    __shared__ int s_affected_count;
-    __shared__ float warp_best_prob[32];
-    __shared__ int warp_best_c[32];
-    __shared__ int warp_best_is_grow[32];
     __shared__ int s_outside_r;
     __shared__ int s_cluster_present[AC_MAX_STAGE_ROWS];
 
-    for (int iter = 0; iter < K; iter++) {                                                                      // 遍历校验行。
-        stage2_collect_affected_rows(affected_rows, m, s_affected_list, &s_affected_count);                     // Stage2 收集受消元影响的行，作为向外扩展的边界。
-        stage2_choose_best_relevant_column(H, pivot_cols_packed, cluster_cols_packed, p,                        // Stage2 选择边界相邻且后验概率最高的非 cluster 列。
-                                           row_cluster_association,
-                                           s_affected_list, s_affected_count,
-                                           m, n, pitch, warp_best_prob, warp_best_c, warp_best_is_grow);
+    stage2_collect_topk_columns(pivot_cols_packed, p, n, pitch, K,
+                                s_top_cols, s_top_probs, s_chunk_cols, s_chunk_probs,
+                                sort_storage);
 
-        int global_best_c = warp_best_c[0];                                                                     // 保存全局最佳 pivot 错误列。
+    for (int iter = 0; iter < K; iter++) {                                                                      // 遍历校验行。
+        int global_best_c = s_top_cols[iter];                                                                   // 保存全局最佳 pivot 错误列。
         if (global_best_c == -1) break;                                                                         // 保存全局最佳 pivot 错误列。
 
         stage2_reset_column_analysis(&s_outside_r, &s_update_count, s_cluster_present);
@@ -1031,11 +1110,17 @@ __global__ void stage2_megakernel_packed(
     unsigned int* pivot_cols_packed, unsigned int* cluster_cols_packed,
     const float* p, int m, int n, int pitch, int K)
 {
+    extern __shared__ unsigned char stage2_topk_smem[];
+    int* s_top_cols = reinterpret_cast<int*>(stage2_topk_smem);
+    float* s_top_probs = reinterpret_cast<float*>(s_top_cols + K);
+    int* s_chunk_cols = reinterpret_cast<int*>(s_top_probs + K);
+    float* s_chunk_probs = reinterpret_cast<float*>(s_chunk_cols + K);
+
     stage2_core_packed(                                                                                         // AC Stage2 主过程：加入 K 个高后验相关列扩展 cluster。
         H, sigma, pivot_rows, pivot_cols, row_pivot_cols, affected_rows,
         cluster_columns, cluster_id, row_cluster_association, next_cluster_id,
         pivot_cols_packed, cluster_cols_packed,
-        p, m, n, pitch, K);
+        p, m, n, pitch, K, s_top_cols, s_top_probs, s_chunk_cols, s_chunk_probs);
 }
 
 __global__ void stage1_debug_megakernel_packed(
@@ -1099,15 +1184,17 @@ __global__ void stage2_debug_megakernel_packed(
     const float* p, int m, int n, int pitch, int K,
     int* trace_types, int* trace_rows, int* trace_cols, int* trace_count, int trace_capacity)
 {
+    extern __shared__ unsigned char stage2_topk_smem[];
+    int* s_top_cols = reinterpret_cast<int*>(stage2_topk_smem);
+    float* s_top_probs = reinterpret_cast<float*>(s_top_cols + K);
+    int* s_chunk_cols = reinterpret_cast<int*>(s_top_probs + K);
+    float* s_chunk_probs = reinterpret_cast<float*>(s_chunk_cols + K);
+
+    __shared__ typename Stage2TopKSort::TempStorage sort_storage;
     __shared__ int connected_clusters[256];
     __shared__ int num_clusters;
     __shared__ int s_update_list[AC_MAX_STAGE_ROWS];
     __shared__ int s_update_count;
-    __shared__ int s_affected_list[AC_MAX_STAGE_ROWS];
-    __shared__ int s_affected_count;
-    __shared__ float warp_best_prob[32];
-    __shared__ int warp_best_c[32];
-    __shared__ int warp_best_is_grow[32];
     __shared__ int s_outside_r;
     __shared__ int s_cluster_present[AC_MAX_STAGE_ROWS];
     __shared__ int selected_count;
@@ -1118,14 +1205,12 @@ __global__ void stage2_debug_megakernel_packed(
     }
     __syncthreads();
 
-    for (int iter = 0; iter < K; iter++) {                                                                      // 遍历校验行。
-        stage2_collect_affected_rows(affected_rows, m, s_affected_list, &s_affected_count);                     // Stage2 收集受消元影响的行，作为向外扩展的边界。
-        stage2_choose_best_relevant_column(H, pivot_cols_packed, cluster_cols_packed, p,                        // Stage2 选择边界相邻且后验概率最高的非 cluster 列。
-                                           row_cluster_association,
-                                           s_affected_list, s_affected_count,
-                                           m, n, pitch, warp_best_prob, warp_best_c, warp_best_is_grow);
+    stage2_collect_topk_columns(pivot_cols_packed, p, n, pitch, K,
+                                s_top_cols, s_top_probs, s_chunk_cols, s_chunk_probs,
+                                sort_storage);
 
-        int global_best_c = warp_best_c[0];                                                                     // 保存全局最佳 pivot 错误列。
+    for (int iter = 0; iter < K; iter++) {                                                                      // 遍历校验行。
+        int global_best_c = s_top_cols[iter];                                                                   // 保存全局最佳 pivot 错误列。
         if (global_best_c == -1) break;                                                                         // 保存全局最佳 pivot 错误列。
 
         stage2_reset_column_analysis(&s_outside_r, &s_update_count, s_cluster_present);
@@ -1169,6 +1254,12 @@ __global__ void stage2_batch_megakernel_packed(
     const float* p_all_shots, const int* failed_indices,
     int m, int n, int pitch, int failed_offset, int K)
 {
+    extern __shared__ unsigned char stage2_topk_smem[];
+    int* s_top_cols = reinterpret_cast<int*>(stage2_topk_smem);
+    float* s_top_probs = reinterpret_cast<float*>(s_top_cols + K);
+    int* s_chunk_cols = reinterpret_cast<int*>(s_top_probs + K);
+    float* s_chunk_probs = reinterpret_cast<float*>(s_chunk_cols + K);
+
     int local = blockIdx.x;                                                                                     // AC 小批次内的失败 shot 编号。
     int failed_pos = failed_offset + local;                                                                     // 失败 shot 列表中的位置。
     int shot_local = failed_indices[failed_pos];                                                                // 失败 shot 在 BP batch 中的原编号。
@@ -1191,7 +1282,7 @@ __global__ void stage2_batch_megakernel_packed(
         H, sigma, pivot_rows, pivot_cols, row_pivot_cols, affected_rows,
         cluster_columns, cluster_id, row_cluster_association, next_cluster_id,
         pivot_cols_packed, cluster_cols_packed,
-        p, m, n, pitch, K);
+        p, m, n, pitch, K, s_top_cols, s_top_probs, s_chunk_cols, s_chunk_probs);
 }
 
 
