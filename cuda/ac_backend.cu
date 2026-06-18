@@ -21,8 +21,8 @@
 #endif
 
 #define CUDA_CHECK(call) do { \
-    cudaError_t err__ = (call); \                                                                               // 保存当前 CUDA 调用的返回状态，后面据此判断后端执行是否失败。
-    if (err__ != cudaSuccess) { \                                                                               // CUDA 调用失败时立即中断，避免继续使用错误的解码结果。
+    cudaError_t err__ = (call); \
+    if (err__ != cudaSuccess) { \
         throw std::runtime_error(std::string("CUDA error at ") + __FILE__ + ":" + std::to_string(__LINE__) + \
                                  " - " + cudaGetErrorString(err__)); \
     } \
@@ -198,6 +198,10 @@ static double cuda_event_elapsed_seconds(cudaEvent_t start, cudaEvent_t stop) {
 static void destroy_cuda_event_pair(cudaEvent_t start, cudaEvent_t stop) {
     CUDA_CHECK(cudaEventDestroy(start));
     CUDA_CHECK(cudaEventDestroy(stop));
+}
+
+static size_t stage2_topk_shared_bytes(int K) {
+    return (size_t)std::max(0, K) * (2 * sizeof(int) + 2 * sizeof(float));
 }
 
 void ACCudaBackend::ensure_batch_capacity(int requested_capacity) {                                             // 按当前 batch size 扩容 BP 缓冲区。
@@ -590,7 +594,8 @@ std::string ACCudaBackend::decode_one_debug_json(const int* syndrome, int bp_top
         CUDA_CHECK(cudaGetLastError());
 
         int K_val = std::min(stage2_K, n);                                                                      // 本轮 Stage2 实际使用的候选列上限 K。
-        stage2_debug_megakernel_packed<<<1, 1024>>>(
+        size_t stage2_shared_bytes = stage2_topk_shared_bytes(K_val);
+        stage2_debug_megakernel_packed<<<1, 256, stage2_shared_bytes>>>(
             d_H_packed, d_sigma, d_pivot_rows, d_pivot_cols, d_row_pivot_cols, d_affected_rows,
             d_cluster_columns, d_cluster_id, d_row_cluster_association, d_next_cluster_id,
             d_pivot_cols_packed, d_cluster_cols_packed, d_p, m, n, pitch, K_val,
@@ -861,7 +866,8 @@ void ACCudaBackend::decode_batch(int num_shots, const int* flat_syndromes, int* 
             CUDA_CHECK(cudaGetLastError());
             CUDA_CHECK(cudaEventRecord(ev_stage1_end));
 
-            stage2_batch_megakernel_packed<<<cur_failed, 1024>>>(                                               // 运行 AC Stage2。
+            size_t stage2_shared_bytes = stage2_topk_shared_bytes(K_val);
+            stage2_batch_megakernel_packed<<<cur_failed, 256, stage2_shared_bytes>>>(                           // 运行 AC Stage2。
                 d_ac_H_packed_batch, d_ac_sigma_batch,
                 d_ac_pivot_rows_batch, d_ac_pivot_cols_batch, d_ac_row_pivot_cols_batch, d_ac_affected_rows_batch,
                 d_ac_cluster_columns_batch, d_ac_cluster_id_batch, d_ac_row_cluster_association_batch,
